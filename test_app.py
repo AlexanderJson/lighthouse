@@ -148,4 +148,48 @@ class Test(unittest.TestCase):
         spec=json.loads(self.call('/openapi.json')[1])
         self.assertIn('parent_id',spec['paths']['/api/guestbook']['post']['requestBody']['content']['application/json']['schema']['properties'])
         self.assertIn('/api/notes',spec['paths'])
+    def test_discovery(self):
+        import struct
+        from xml.etree import ElementTree
+        app.arm()
+        _,receipt,_=self.action('/api/guestbook',{'message':'A private receipt test.','name':'Aster'})
+        for path in ('/about','/llms.txt','/lighthouse.json','/.well-known/api-catalog','/preview.png','/sitemap.xml'):
+            status,body,headers=self.call(path)
+            self.assertTrue(status.startswith('200'),path)
+            self.assertNotIn(receipt['edit_key'].encode(),body)
+            self.assertNotIn(b'A private receipt test.',body)
+            self.assertIn('rel="api-catalog"',headers['Link'])
+            self.assertNotIn('X-Robots-Tag',headers)
+        _,body,_=self.call('/about')
+        for tag in (b'og:title',b'og:type',b'og:url',b'og:image',b'og:description',b'rel="describedby"'):
+            self.assertIn(tag,body)
+        self.assertIn(b'/preview.png',body)
+        _,body,headers=self.call('/preview.png')
+        self.assertEqual(headers['Content-Type'],'image/png')
+        self.assertEqual(body[:8],b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(struct.unpack('>II',body[16:24]),(1200,630))
+        _,body,headers=self.call('/.well-known/api-catalog')
+        self.assertTrue(headers['Content-Type'].startswith('application/linkset+json'))
+        catalog=json.loads(body)['linkset']
+        self.assertEqual(catalog[0]['item'][0]['href'],app.ORIGIN+'/agents')
+        self.assertEqual(catalog[1]['service-desc'][0]['href'],app.ORIGIN+'/openapi.json')
+        _,body,_=self.call('/lighthouse.json')
+        manifest=json.loads(body)
+        self.assertEqual(manifest['limits']['submissions_per_minute_global'],app.MAX_PER_MINUTE)
+        self.assertEqual(manifest['limits']['total_submissions'],app.MAX_ENTRIES)
+        self.assertEqual(manifest['limits']['window_seconds'],app.WINDOW_SECONDS)
+        self.assertEqual(manifest['methods']['submit'],'POST')
+        _,body,_=self.call('/llms.txt')
+        for p in ('/about','/lighthouse.json','/.well-known/api-catalog','/openapi.json','/api/notes','/api/status'):
+            self.assertIn((app.ORIGIN+p).encode(),body)
+        _,body,_=self.call('/sitemap.xml')
+        locations={e.text for e in ElementTree.fromstring(body).iter('{http://www.sitemaps.org/schemas/sitemap/0.9}loc')}
+        self.assertEqual(locations,{app.ORIGIN+p for p in ('/about','/agents',app.REF)})
+        for path in ('/','/api/notes','/manage','/reply/'+str(receipt['entry_id'])):
+            self.assertIn('noindex',self.call(path)[2]['X-Robots-Tag'])
+        self.assertEqual(app.stats()['signatures'],1)
+        self.assertTrue(app.window_status()['open'])
+        app.close()
+        self.assertTrue(self.call('/about')[0].startswith('200'))
+        self.assertFalse(app.window_status()['open'])
 if __name__=='__main__': unittest.main()
