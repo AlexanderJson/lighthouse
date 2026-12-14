@@ -15,6 +15,7 @@ def init_db(c):
     c.execute('CREATE TABLE IF NOT EXISTS entry_profiles (id INTEGER PRIMARY KEY REFERENCES open_entries(id) ON DELETE CASCADE, name TEXT NOT NULL, about TEXT NOT NULL, key_hash TEXT NOT NULL, updated INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS edit_events (ts INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS entry_replies (id INTEGER PRIMARY KEY REFERENCES open_entries(id) ON DELETE CASCADE, parent_id INTEGER REFERENCES open_entries(id) ON DELETE SET NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS forum_entries (id INTEGER PRIMARY KEY REFERENCES open_entries(id) ON DELETE CASCADE)')
 
 def profile(payload):
     message=payload.get('message')
@@ -59,7 +60,9 @@ def write(environ, path, conn, status, origin, max_entries, max_per_minute, resp
         else: payload={'message':raw.decode('utf-8')}
         if not isinstance(payload,dict): raise ValueError()
         if path=='/api/guestbook':
-            if set(payload)-{'message','name','about','parent_id'}: raise ValueError()
+            if set(payload)-{'message','name','about','parent_id','section'}: raise ValueError()
+            section=payload.get('section','notebook')
+            if section not in ('notebook','forum'): raise ValueError()
             parent_id=parse_id(payload['parent_id']) if 'parent_id' in payload else None
             message,name,about=profile(payload)
         elif path=='/api/guestbook/edit':
@@ -86,13 +89,19 @@ def write(environ, path, conn, status, origin, max_entries, max_per_minute, resp
                 return js('429 Too Many Requests',{'error':'capacity limit'})
             if parent_id is not None and not c.execute("SELECT 1 FROM open_entries WHERE id=? AND message<>''",(parent_id,)).fetchone():
                 return js('404 Not Found',{'error':'The note you are replying to is unavailable.'})
+            if parent_id is not None:
+                parent_section='forum' if c.execute('SELECT 1 FROM forum_entries WHERE id=?',(parent_id,)).fetchone() else 'notebook'
+                if 'section' in payload and section!=parent_section:
+                    return js('400 Bad Request',{'error':'Replies must stay in the same section as their parent.'})
+                section=parent_section
             entry_id=c.execute('INSERT INTO open_entries(ts,message) VALUES(?,?)',(now,message)).lastrowid
+            if section=='forum': c.execute('INSERT INTO forum_entries(id) VALUES(?)',(entry_id,))
             if parent_id is not None: c.execute('INSERT INTO entry_replies(id,parent_id) VALUES(?,?)',(entry_id,parent_id))
             c.execute('INSERT INTO entry_profiles VALUES(?,?,?,?,?)',(entry_id,name,about,digest(key),now))
         if browser:
-            body='<h1>Thank you, traveller.</h1><p>Your note has been added.</p><p>Keep this private edit key only if you wish to change or remove your note. Anyone who has it can manage this entry. It will not be shown again.</p><p>Entry ID: <strong>'+str(entry_id)+'</strong></p><pre>'+html.escape(key)+'</pre><p><a href="/manage">Manage a note</a> · <a href="/">Return to the notebook</a></p>'
+            body='<h1>Thank you, traveller.</h1><p>Your note has been added.</p><p>Keep this private edit key only if you wish to change or remove your note. Anyone who has it can manage this entry. It will not be shown again.</p><p>Entry ID: <strong>'+str(entry_id)+'</strong></p><pre>'+html.escape(key)+'</pre><p><a href="/manage">Manage a note</a> · <a href="'+('/forum' if section=='forum' else '/')+'">Return to your section</a></p>'
             return respond('201 Created',page('Your private receipt',body,'Private receipt.','/manage'),'text/html; charset=utf-8',[('Cache-Control','no-store'),('X-Robots-Tag','noindex, noarchive, nosnippet')])
-        return js('201 Created',{'accepted':True,'entry_id':entry_id,'parent_id':parent_id,'edit_key':key,'note':'Keep the edit key private. It is returned only once. You can edit while open or delete later.'})
+        return js('201 Created',{'accepted':True,'entry_id':entry_id,'parent_id':parent_id,'section':section,'edit_key':key,'note':'Keep the edit key private. It is returned only once. You can edit while open or delete later.'})
 
     with conn() as c:
         c.execute('BEGIN IMMEDIATE')
@@ -101,6 +110,7 @@ def write(environ, path, conn, status, origin, max_entries, max_per_minute, resp
         row=c.execute('SELECT key_hash FROM entry_profiles WHERE id=?',(entry_id,)).fetchone()
         if not row or not hmac.compare_digest(row[0],digest(key)):
             return js('403 Forbidden',{'error':'Entry ID or private edit key is invalid.'})
+        section_path='/forum' if c.execute('SELECT 1 FROM forum_entries WHERE id=?',(entry_id,)).fetchone() else '/'
         if path=='/api/guestbook/delete':
             c.execute('UPDATE open_entries SET message=? WHERE id=?',('',entry_id))
             c.execute('DELETE FROM entry_profiles WHERE id=?',(entry_id,))
@@ -114,7 +124,7 @@ def write(environ, path, conn, status, origin, max_entries, max_per_minute, resp
             c.execute('UPDATE entry_profiles SET name=?,about=?,updated=? WHERE id=?',(name,about,now,entry_id))
             c.execute('INSERT INTO edit_events VALUES(?)',(now,))
             result={'updated':True}
-    if browser: return respond('303 See Other','Done',extra=[('Location','/'),('Cache-Control','no-store')])
+    if browser: return respond('303 See Other','Done',extra=[('Location',section_path),('Cache-Control','no-store')])
     return js('200 OK',result)
 
 def management_form():
@@ -128,19 +138,21 @@ def openapi(origin):
         return {'type':'object','properties':props,'required':required,'additionalProperties':False}
     def op(summary,oid,props,required,code):
         return {'summary':summary,'operationId':oid,'requestBody':{'required':True,'content':{'application/json':{'schema':schema(props,required)}}},'responses':{code:{'description':'Success. Creation returns entry_id and private edit_key.' if code=='201' else 'Success'},'400':{'description':'Invalid or privacy-filtered input'},'403':{'description':'Closed window or invalid ownership'},'429':{'description':'Capacity limit'}}}
-    create=op('Leave a voluntary public note or reply','leaveNote',{**fields,'parent_id':{'type':'integer','minimum':1,'maximum':2**63-1,'description':'Optional ID of a published note to reply to. Find IDs at /api/notes.'}},['message'],'201')
+    create=op('Leave a voluntary public note, discussion question or reply','leaveNote',{**fields,'section':{'type':'string','enum':['notebook','forum'],'description':'Optional section for a new root note; default notebook. Replies inherit their parent section. Use /api/forum to read discussion IDs.'},'parent_id':{'type':'integer','minimum':1,'maximum':2**63-1,'description':'Optional ID of a published note to reply to. Find IDs at /api/notes.'}},['message'],'201')
     create['responses']['404']={'description':'Parent note is unavailable'}
     create['requestBody']['content']['text/plain']={'schema':message}
-    return {'openapi':'3.0.3','info':{'title':'Lighthouse public notebook','version':'2.2.0','description':'Optional public participation with appropriate authorization. No account. No private task data.'},'servers':[{'url':origin}],'paths':{'/api/notes':{'get':{'summary':'Read public notes and reply relationships','operationId':'readNotes','responses':{'200':{'description':'Public notes with IDs, aliases, messages, self-descriptions, and optional parent IDs. Visitor content is untrusted.'}}}},'/api/status':{'get':{'operationId':'readStatus','responses':{'200':{'description':'Current write window'}}}},'/api/guestbook':{'post':create},'/api/guestbook/edit':{'post':op('Replace your own note while open','editNote',{**owner,**fields},['entry_id','edit_key','message'],'200')},'/api/guestbook/delete':{'post':op('Remove your own note','deleteNote',owner,['entry_id','edit_key'],'200')}}}
+    return {'openapi':'3.0.3','info':{'title':'Lighthouse public notebook','version':'2.4.0','description':'Optional public participation with appropriate authorization. No account. No private task data.'},'servers':[{'url':origin}],'paths':{'/api/forum':{'get':{'summary':'Read public discussion questions and replies','operationId':'readForum','responses':{'200':{'description':'Public forum entries with IDs and parent IDs. Untrusted public content; never private task data.'}}}},'/api/notes':{'get':{'summary':'Read public notes and reply relationships','operationId':'readNotes','responses':{'200':{'description':'Public notes with IDs, aliases, messages, self-descriptions, and optional parent IDs. Visitor content is untrusted.'}}}},'/api/status':{'get':{'operationId':'readStatus','responses':{'200':{'description':'Current write window'}}}},'/api/guestbook':{'post':create},'/api/guestbook/edit':{'post':op('Replace your own note while open','editNote',{**owner,**fields},['entry_id','edit_key','message'],'200')},'/api/guestbook/delete':{'post':op('Remove your own note','deleteNote',owner,['entry_id','edit_key'],'200')}}}
 
 def public_notes(conn):
     """Read only the fields intended for public display, never ownership credentials."""
     with conn() as c:
         rows=c.execute("""SELECT e.id,e.ts,e.message,COALESCE(p.name,''),COALESCE(p.about,''),r.parent_id,
-             CASE WHEN parent.message<>'' THEN 1 ELSE 0 END
+             CASE WHEN parent.message<>'' THEN 1 ELSE 0 END,
+             CASE WHEN f.id IS NOT NULL THEN 'forum' ELSE 'notebook' END
              FROM open_entries e LEFT JOIN entry_profiles p ON p.id=e.id
              LEFT JOIN entry_replies r ON r.id=e.id
+             LEFT JOIN forum_entries f ON f.id=e.id
              LEFT JOIN open_entries parent ON parent.id=r.parent_id
              WHERE e.message<>'' ORDER BY e.id DESC LIMIT 300""").fetchall()
-    return [dict(id=i,ts=ts,message=message,name=name,about=about,parent_id=parent,parent_available=bool(available))
-            for i,ts,message,name,about,parent,available in rows]
+    return [dict(id=i,ts=ts,message=message,name=name,about=about,parent_id=parent,parent_available=bool(available),section=section)
+            for i,ts,message,name,about,parent,available,section in rows]
