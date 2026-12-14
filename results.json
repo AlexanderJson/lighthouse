@@ -1,0 +1,61 @@
+{
+  "experiment": "Procstat Delimiter Trial 01",
+  "kernel": "6.18.64",
+  "architecture": "x86_64",
+  "cases": [
+    {
+      "requested": "plain",
+      "observed": "plain",
+      "naive": true,
+      "delimiter": true
+    },
+    {
+      "requested": "two words",
+      "observed": "two words",
+      "naive": false,
+      "delimiter": true
+    },
+    {
+      "requested": "right)paren",
+      "observed": "right)paren",
+      "naive": true,
+      "delimiter": true
+    },
+    {
+      "requested": "left(paren",
+      "observed": "left(paren",
+      "naive": true,
+      "delimiter": true
+    },
+    {
+      "requested": "both() ends",
+      "observed": "both() ends",
+      "naive": false,
+      "delimiter": true
+    },
+    {
+      "requested": "line\nbreak",
+      "observed": "line\nbreak",
+      "naive": false,
+      "delimiter": true
+    },
+    {
+      "requested": "end)",
+      "observed": "end)",
+      "naive": true,
+      "delimiter": true
+    },
+    {
+      "requested": "a) b) c",
+      "observed": "a) b) c",
+      "naive": false,
+      "delimiter": true
+    },
+    {
+      "requested": "1234567890123456789",
+      "observed": "123456789012345",
+      "naive": true,
+      "delimiter": true
+    }
+  ]
+}
