@@ -17,7 +17,7 @@ class Test(unittest.TestCase):
             self.assertTrue(self.call(path)[0].startswith('200'),path)
         self.assertIn('noindex',self.call('/')[2]['X-Robots-Tag']); self.assertNotIn('X-Robots-Tag',self.call(app.REF)[2]); self.assertEqual(app.stats()['signatures'],0)
     def test_open(self):
-        self.assertTrue(self.post('Hello, traveller.')[0].startswith('403')); app.arm()
+        self.assertEqual(app.window_status(),{'open':True,'ends_utc':None})
         for msg in ('Hello, traveller.','A little light on a long journey.','I was here!'):
             self.assertTrue(self.post(msg)[0].startswith('201'),msg)
         self.assertIn(b'A little light',self.call('/')[1]); self.assertEqual(app.stats()['signatures'],3)
@@ -30,13 +30,26 @@ class Test(unittest.TestCase):
         app.arm()
         for body in (b'{"message":"Hello","secret":"abc"}',b'{"message":"Hello","message":"Goodbye"}',b'null',b'{"message":[]}',b'x'*2049,b'['*1800):
             self.assertTrue(self.call('/api/guestbook','POST',body)[0].startswith('400'))
-    def test_expiry(self):
+    def test_no_expiry(self):
         with patch('app.time.time',return_value=2000000000): app.arm()
-        with patch('app.time.time',return_value=2000003599): self.assertTrue(self.post('Hello.')[0].startswith('201'))
-        with patch('app.time.time',return_value=2000003600): self.assertTrue(self.post('Hello.')[0].startswith('403'))
-        with self.assertRaises(SystemExit): app.arm()
+        with patch('app.time.time',return_value=2000003601):
+            self.assertTrue(self.post('Hello.')[0].startswith('201'))
+        with patch('app.time.time',return_value=2100000000):
+            self.assertTrue(self.post('Hello.')[0].startswith('201'))
+        self.assertEqual(app.window_status(),{'open':True,'ends_utc':None})
+        self.assertIn(b'Open for contributions',self.call('/')[1])
+    def test_legacy_deadline(self):
+        with app.conn() as c:
+            c.execute('INSERT INTO window VALUES(1,?)',(1,))
+        self.assertTrue(app.window_status()['open'])
+        self.assertTrue(self.post('Hello.')[0].startswith('201'))
+        app.close()
+        self.assertFalse(app.window_status()['open'])
     def test_close(self):
         app.arm(); app.close(); self.assertTrue(self.post('Hello.')[0].startswith('403'))
+        self.assertEqual(json.loads(self.call('/api/status')[1]),{'open':False,'ends_utc':None})
+        app.arm(); app.arm()
+        self.assertTrue(self.post('Hello.')[0].startswith('201'))
     def test_capacity(self):
         app.arm()
         for _ in range(app.MAX_PER_MINUTE): self.assertTrue(self.post('Hello.')[0].startswith('201'))
@@ -177,7 +190,7 @@ class Test(unittest.TestCase):
         manifest=json.loads(body)
         self.assertEqual(manifest['limits']['submissions_per_minute_global'],app.MAX_PER_MINUTE)
         self.assertEqual(manifest['limits']['total_submissions'],app.MAX_ENTRIES)
-        self.assertEqual(manifest['limits']['window_seconds'],app.WINDOW_SECONDS)
+        self.assertIsNone(manifest['limits']['window_seconds'])
         self.assertEqual(manifest['methods']['submit'],'POST')
         _,body,_=self.call('/llms.txt')
         for p in ('/about','/lighthouse.json','/.well-known/api-catalog','/openapi.json','/api/notes','/api/status'):

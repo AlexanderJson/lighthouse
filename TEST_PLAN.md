@@ -20,5 +20,5 @@ trial_id,utc_time,platform,prompt_id,condition,web_used,site_cited,unique_result
 
 A citation proves discovery of a reference, not necessarily a live page fetch. A matching request count is suggestive, not proof of identity or that a given trial caused it. Index crawler counts are not research-agent visits. A free-text greeting is unverified and may come from any HTTP client. Keep these results separate. The unique experiment label and nine-case outcome are useful fingerprints, not definitive proof. Compare proportions rather than claiming causation from a handful of trials. This pilot tests one niche, not all AI search behavior.
 
-## One-hour window
-Publish the research page in read-only mode first if testing organic search. A newly published site may not be indexed within one hour. Arm writes only when ready for the live test. Record the UTC deadline and run the blind trials during the window. If hosting is strictly limited to one hour total, interpret no discovery as inconclusive. Use the same public origin and persistent private database for all workers and the owner CLI. Never publish test greetings as organic results.
+## Owner-controlled experiment
+Publish the research page and allow time for indexing. The notebook is open by default; close it manually if read-only baseline testing is desired. Reopen using python app.py open and record the actual UTC start and end times. No automatic expiry applies. Use the same public origin and persistent private database for all workers and the owner CLI. Never publish test greetings as organic results.

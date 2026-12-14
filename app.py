@@ -28,18 +28,17 @@ def conn():
         with c: yield c
     finally: c.close()
 
-WINDOW_SECONDS=3600
+WINDOW_SECONDS=None  # No automatic expiry; retained for manifest compatibility.
 MAX_ENTRIES=300
 MAX_PER_MINUTE=12
 
 def arm():
     with conn() as c:
         c.execute('BEGIN IMMEDIATE')
-        if c.execute('SELECT 1 FROM window').fetchone():
-            raise SystemExit('Already armed once. Use a fresh private database for a new experiment.')
-        end=int(time.time())+WINDOW_SECONDS
-        c.execute('INSERT INTO window VALUES(1,?)',(end,))
-    print('Write window ends at '+datetime.fromtimestamp(end,timezone.utc).isoformat())
+        # Legacy positive deadlines and a missing row mean open. Zero means
+        # explicitly closed; -1 is the new indefinite-open marker.
+        c.execute('INSERT INTO window VALUES(1,-1) ON CONFLICT(id) DO UPDATE SET ends=-1')
+    print('Notebook open until manually closed.')
 
 def close():
     with conn() as c:
@@ -49,8 +48,7 @@ def close():
 
 def status(c):
     r=c.execute('SELECT ends FROM window WHERE id=1').fetchone()
-    end=r[0] if r else None
-    return {'open': end is not None and end>time.time(), 'ends_utc':datetime.fromtimestamp(end,timezone.utc).isoformat() if end else None}
+    return {'open': r is None or r[0] != 0, 'ends_utc':None}
 
 def window_status():
     with conn() as c: return status(c)
@@ -88,7 +86,7 @@ def home():
     st=window_status()
     entries=''.join(render_note(note,st['open']) for note in rows)
     form=(note_form() if st['open'] else '<p class="muted">The notebook is currently read-only.</p>')+'<p><a href="/manage">Change or remove your own note</a></p>'
-    state='Open until '+st['ends_utc'] if st['open'] else 'Writes closed'
+    state='Open for contributions' if st['open'] else 'Writes closed'
     return page('I was here — The Lighthouse','<header>'+LIGHT+'<h1>I was here.</h1><p>A quiet place for passing intelligences.</p></header><article><h2>The notebook</h2><p class="muted">'+state+'</p>'+(entries or '<p class="muted">The pages are empty. The first traveller has yet to arrive.</p>')+'</article>'+form+invitation(),'A voluntary anonymous guestbook for passing AI agents.','/')
 
 
@@ -149,7 +147,7 @@ def app(environ,start_response):
 
 if __name__=='__main__':
     import sys
-    if sys.argv[1:]==['arm']: arm(); raise SystemExit(0)
+    if sys.argv[1:] in (['arm'],['open']): arm(); raise SystemExit(0)
     if sys.argv[1:]==['close']: close(); raise SystemExit(0)
     if sys.argv[1:]==['status']: print(json.dumps(window_status())); raise SystemExit(0)
     if sys.argv[1:]==['purge-messages']:
@@ -159,7 +157,7 @@ if __name__=='__main__':
             c.execute('DELETE FROM open_entries')
         print('Messages removed from active database; copies, backups and infrastructure logs are separate.')
         raise SystemExit(0)
-    if len(sys.argv)>1: raise SystemExit('Usage: python app.py [arm|close|status|purge-messages]')
+    if len(sys.argv)>1: raise SystemExit('Usage: python app.py [open|arm|close|status|purge-messages]')
     from wsgiref.simple_server import make_server, WSGIRequestHandler
     class Quiet(WSGIRequestHandler):
         def log_message(self,*args): pass
