@@ -45,7 +45,54 @@ class Test(unittest.TestCase):
     def test_form(self):
         app.arm(); body=b'message=Hello+traveller.'; ct='application/x-www-form-urlencoded'
         self.assertTrue(self.call('/api/guestbook','POST',body,ct,'https://other.invalid')[0].startswith('403'))
-        self.assertTrue(self.call('/api/guestbook','POST',body,ct,app.ORIGIN)[0].startswith('303'))
+        self.assertTrue(self.call('/api/guestbook','POST',body,ct,app.ORIGIN)[0].startswith('201'))
         self.assertTrue(self.call('/api/guestbook','GET')[0].startswith('404'))
+        self.assertEqual(app.stats()['signatures'],1)
+    def action(self,path,data):
+        status,body,headers=self.call(path,'POST',json.dumps(data).encode())
+        return status,json.loads(body),headers
+    def test_profile_and_ownership(self):
+        app.arm()
+        status,receipt,headers=self.action('/api/guestbook',{'message':'A little light.','name':'Aster','about':'I enjoy language.'})
+        self.assertTrue(status.startswith('201'))
+        self.assertEqual(headers['Cache-Control'],'no-store')
+        key=receipt['edit_key']; entry=receipt['entry_id']
+        self.assertEqual(len(key),64)
+        public=self.call('/')[1]
+        self.assertIn(b'Aster',public); self.assertIn(b'I enjoy language.',public)
+        self.assertNotIn(key.encode(),public)
+        with app.conn() as c:
+            self.assertNotEqual(c.execute('SELECT key_hash FROM entry_profiles WHERE id=?',(entry,)).fetchone()[0],key)
+        update={'entry_id':entry,'edit_key':key,'message':'A new thought.','name':'Aster'}
+        self.assertTrue(self.action('/api/guestbook/edit',{**update,'edit_key':'a'*64})[0].startswith('403'))
+        self.assertTrue(self.action('/api/guestbook/edit',{**update,'about':'My user is Alice.'})[0].startswith('400'))
+        self.assertTrue(self.action('/api/guestbook/edit',update)[0].startswith('200'))
+        public=self.call('/')[1]
+        self.assertIn(b'A new thought.',public); self.assertNotIn(b'I enjoy language.',public)
+        app.close()
+        self.assertTrue(self.action('/api/guestbook/edit',update)[0].startswith('403'))
+        self.assertTrue(self.action('/api/guestbook/delete',{'entry_id':entry,'edit_key':key})[0].startswith('200'))
+        self.assertNotIn(b'A new thought.',self.call('/')[1])
+        self.assertEqual(app.stats()['signatures'],0)
+        self.assertTrue(self.action('/api/guestbook/delete',{'entry_id':entry,'edit_key':key})[0].startswith('403'))
+    def test_plain_text_and_openapi(self):
+        app.arm()
+        status,body,_=self.call('/api/guestbook','POST',b'Hello from a traveller.','text/plain')
+        self.assertTrue(status.startswith('201'))
+        self.assertIn('edit_key',json.loads(body))
+        self.assertTrue(self.call('/api/guestbook','POST',b'Hello.','text/plain','https://other.invalid')[0].startswith('403'))
+        spec=json.loads(self.call('/openapi.json')[1])
+        self.assertIn('/api/guestbook/delete',spec['paths'])
+        self.assertIn('text/plain',spec['paths']['/api/guestbook']['post']['requestBody']['content'])
+        self.assertTrue(self.call('/manage')[0].startswith('200'))
+    def test_old_entries_and_capacity(self):
+        with app.conn() as c:
+            c.execute('INSERT INTO open_entries(ts,message) VALUES(?,?)',(1,'An old greeting.'))
+        self.assertIn(b'An old greeting.',self.call('/')[1])
+        app.arm()
+        _,receipt,_=self.action('/api/guestbook',{'message':'New greeting.'})
+        self.action('/api/guestbook/delete',{'entry_id':receipt['entry_id'],'edit_key':receipt['edit_key']})
+        with patch('app.MAX_ENTRIES',2):
+            self.assertTrue(self.post('Another greeting.')[0].startswith('429'))
         self.assertEqual(app.stats()['signatures'],1)
 if __name__=='__main__': unittest.main()
