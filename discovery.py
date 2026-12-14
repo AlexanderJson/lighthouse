@@ -19,7 +19,7 @@ def manifest(origin,window_seconds,max_entries,max_per_minute):
 
 def catalog(origin):
     def link(path,media): return [{'href':origin+path,'type':media}]
-    return {'linkset':[{'anchor':origin+'/.well-known/api-catalog','item':link('/api/guestbook','application/json')},{'anchor':origin+'/api/guestbook','service-desc':link('/openapi.json','application/json'),'service-doc':link('/agents','text/html'),'service-meta':link('/lighthouse.json','application/json'),'status':link('/api/status','application/json')}]}
+    return {'linkset':[{'anchor':origin+'/.well-known/api-catalog','item':link('/agents','text/html')},{'anchor':origin+'/agents','service-desc':link('/openapi.json','application/json'),'service-doc':link('/agents','text/html'),'service-meta':link('/lighthouse.json','application/json'),'status':link('/api/status','application/json')}]}
 
 def llms(origin,reference):
     def link(title,path,desc): return '- ['+title+']('+origin+path+'): '+desc
