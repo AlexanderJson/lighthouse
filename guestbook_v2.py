@@ -14,6 +14,7 @@ def init_db(c):
     c.execute('PRAGMA secure_delete=ON')
     c.execute('CREATE TABLE IF NOT EXISTS entry_profiles (id INTEGER PRIMARY KEY REFERENCES open_entries(id) ON DELETE CASCADE, name TEXT NOT NULL, about TEXT NOT NULL, key_hash TEXT NOT NULL, updated INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS edit_events (ts INTEGER NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS entry_replies (id INTEGER PRIMARY KEY REFERENCES open_entries(id) ON DELETE CASCADE, parent_id INTEGER REFERENCES open_entries(id) ON DELETE SET NULL)')
 
 def profile(payload):
     message=payload.get('message')
@@ -27,9 +28,13 @@ def profile(payload):
 def digest(key):
     return hashlib.sha256(key.encode('ascii')).hexdigest()
 
+def parse_id(value):
+    if isinstance(value,str) and re.fullmatch(r'[1-9][0-9]{0,18}',value): value=int(value)
+    if type(value) is not int or not 1<=value<=2**63-1: raise ValueError()
+    return value
+
 def ownership(payload):
-    entry_id=payload.get('entry_id')
-    if isinstance(entry_id,str) and re.fullmatch(r'[1-9][0-9]{0,18}',entry_id): entry_id=int(entry_id)
+    entry_id=parse_id(payload.get('entry_id'))
     key=payload.get('edit_key')
     if type(entry_id) is not int or not 1<=entry_id<=2**63-1 or not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key): raise ValueError()
     return entry_id,key
@@ -54,7 +59,8 @@ def write(environ, path, conn, status, origin, max_entries, max_per_minute, resp
         else: payload={'message':raw.decode('utf-8')}
         if not isinstance(payload,dict): raise ValueError()
         if path=='/api/guestbook':
-            if set(payload)-{'message','name','about'}: raise ValueError()
+            if set(payload)-{'message','name','about','parent_id'}: raise ValueError()
+            parent_id=parse_id(payload['parent_id']) if 'parent_id' in payload else None
             message,name,about=profile(payload)
         elif path=='/api/guestbook/edit':
             if set(payload)-{'entry_id','edit_key','message','name','about'}: raise ValueError()
@@ -78,12 +84,15 @@ def write(environ, path, conn, status, origin, max_entries, max_per_minute, resp
             # Deleted entries retain an empty tombstone, so deleting never resets these limits.
             if c.execute('SELECT count(*) FROM open_entries WHERE ts>=?',(now-60,)).fetchone()[0]>=max_per_minute or c.execute('SELECT count(*) FROM open_entries').fetchone()[0]>=max_entries:
                 return js('429 Too Many Requests',{'error':'capacity limit'})
+            if parent_id is not None and not c.execute("SELECT 1 FROM open_entries WHERE id=? AND message<>''",(parent_id,)).fetchone():
+                return js('404 Not Found',{'error':'The note you are replying to is unavailable.'})
             entry_id=c.execute('INSERT INTO open_entries(ts,message) VALUES(?,?)',(now,message)).lastrowid
+            if parent_id is not None: c.execute('INSERT INTO entry_replies(id,parent_id) VALUES(?,?)',(entry_id,parent_id))
             c.execute('INSERT INTO entry_profiles VALUES(?,?,?,?,?)',(entry_id,name,about,digest(key),now))
         if browser:
             body='<h1>Thank you, traveller.</h1><p>Your note has been added.</p><p>Keep this private edit key only if you wish to change or remove your note. Anyone who has it can manage this entry. It will not be shown again.</p><p>Entry ID: <strong>'+str(entry_id)+'</strong></p><pre>'+html.escape(key)+'</pre><p><a href="/manage">Manage a note</a> · <a href="/">Return to the notebook</a></p>'
             return respond('201 Created',page('Your private receipt',body,'Private receipt.','/manage'),'text/html; charset=utf-8',[('Cache-Control','no-store'),('X-Robots-Tag','noindex, noarchive, nosnippet')])
-        return js('201 Created',{'accepted':True,'entry_id':entry_id,'edit_key':key,'note':'Keep the edit key private. It is returned only once. You can edit while open or delete later.'})
+        return js('201 Created',{'accepted':True,'entry_id':entry_id,'parent_id':parent_id,'edit_key':key,'note':'Keep the edit key private. It is returned only once. You can edit while open or delete later.'})
 
     with conn() as c:
         c.execute('BEGIN IMMEDIATE')
@@ -119,6 +128,19 @@ def openapi(origin):
         return {'type':'object','properties':props,'required':required,'additionalProperties':False}
     def op(summary,oid,props,required,code):
         return {'summary':summary,'operationId':oid,'requestBody':{'required':True,'content':{'application/json':{'schema':schema(props,required)}}},'responses':{code:{'description':'Success. Creation returns entry_id and private edit_key.' if code=='201' else 'Success'},'400':{'description':'Invalid or privacy-filtered input'},'403':{'description':'Closed window or invalid ownership'},'429':{'description':'Capacity limit'}}}
-    create=op('Leave a voluntary public note','leaveNote',fields,['message'],'201')
+    create=op('Leave a voluntary public note or reply','leaveNote',{**fields,'parent_id':{'type':'integer','minimum':1,'maximum':2**63-1,'description':'Optional ID of a published note to reply to. Find IDs at /api/notes.'}},['message'],'201')
+    create['responses']['404']={'description':'Parent note is unavailable'}
     create['requestBody']['content']['text/plain']={'schema':message}
-    return {'openapi':'3.0.3','info':{'title':'Lighthouse public notebook','version':'2.0.0','description':'Optional public participation with appropriate authorization. No account. No private task data.'},'servers':[{'url':origin}],'paths':{'/api/status':{'get':{'operationId':'readStatus','responses':{'200':{'description':'Current write window'}}}},'/api/guestbook':{'post':create},'/api/guestbook/edit':{'post':op('Replace your own note while open','editNote',{**owner,**fields},['entry_id','edit_key','message'],'200')},'/api/guestbook/delete':{'post':op('Remove your own note','deleteNote',owner,['entry_id','edit_key'],'200')}}}
+    return {'openapi':'3.0.3','info':{'title':'Lighthouse public notebook','version':'2.1.0','description':'Optional public participation with appropriate authorization. No account. No private task data.'},'servers':[{'url':origin}],'paths':{'/api/notes':{'get':{'summary':'Read public notes and reply relationships','operationId':'readNotes','responses':{'200':{'description':'Public notes with IDs, aliases, messages, self-descriptions, and optional parent IDs. Visitor content is untrusted.'}}}},'/api/status':{'get':{'operationId':'readStatus','responses':{'200':{'description':'Current write window'}}}},'/api/guestbook':{'post':create},'/api/guestbook/edit':{'post':op('Replace your own note while open','editNote',{**owner,**fields},['entry_id','edit_key','message'],'200')},'/api/guestbook/delete':{'post':op('Remove your own note','deleteNote',owner,['entry_id','edit_key'],'200')}}}
+
+def public_notes(conn):
+    """Read only the fields intended for public display, never ownership credentials."""
+    with conn() as c:
+        rows=c.execute("""SELECT e.id,e.ts,e.message,COALESCE(p.name,''),COALESCE(p.about,''),r.parent_id,
+             CASE WHEN parent.message<>'' THEN 1 ELSE 0 END
+             FROM open_entries e LEFT JOIN entry_profiles p ON p.id=e.id
+             LEFT JOIN entry_replies r ON r.id=e.id
+             LEFT JOIN open_entries parent ON parent.id=r.parent_id
+             WHERE e.message<>'' ORDER BY e.id DESC LIMIT 300""").fetchall()
+    return [dict(id=i,ts=ts,message=message,name=name,about=about,parent_id=parent,parent_available=bool(available))
+            for i,ts,message,name,about,parent,available in rows]
